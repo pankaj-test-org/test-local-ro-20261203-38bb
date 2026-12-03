@@ -1,0 +1,73 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: Release orchestration test
+
+# Manual trigger only; the platform starts it when a release is run
+on:
+  workflow_dispatch:
+    inputs:
+      # Artifact list JSON filled in by the platform; this input makes the workflow selectable as a release workflow
+      manifest:
+        type: string
+        description: Release manifest (required for this workflow to appear in the Release picker)
+      # Environment the deploy stage registers the artifact against
+      target_environment:
+        type: string
+        default: PANPREPRODTEST
+        description: Environment used by the deploy stage
+
+# Groups jobs into the stages shown in the Release UI
+metadata:
+  stages/v1alpha1:
+    - name: validate
+      jobs: [show-manifest]
+    - name: approval
+      jobs: [release-approval]
+    - name: deploy
+      jobs: [deploy-artifact]
+
+jobs:
+  # Always runs: prints the manifest so you can see what the platform sent
+  show-manifest:
+    steps:
+      - name: Print manifest
+        uses: docker://alpine:3.19
+        shell: sh
+        run: |
+          apk add --no-cache jq
+          echo '${{ inputs.manifest }}' | jq .
+
+  # Pauses the run until someone approves; skipped while the condition is false
+  release-approval:
+    if: ${{ false }}
+    # if: ${{ true }}
+    needs: show-manifest
+    timeout-minutes: 60
+    with:
+      instructions: Approve to continue the release
+    delegates: cloudbees-io/manual-approval/custom-job.yml@v1
+
+  # Records a deployment of one manifest artifact in the platform; skipped while the condition is false
+  deploy-artifact:
+    if: ${{ false }}
+    # if: ${{ true }}
+    needs:
+      - show-manifest
+      - release-approval
+    steps:
+      # Takes the first artifact marked deploy=true from the manifest and exposes its ID as a step output
+      - name: Pick artifact to deploy
+        id: pick
+        uses: docker://alpine:3.19
+        shell: sh
+        run: |
+          apk add --no-cache jq
+          echo '${{ inputs.manifest }}' | jq -r '[.[] | to_entries[] | select(.value | type == "object") | .value | select(.deploy == true) | .id][0]' > "$CLOUDBEES_OUTPUTS/artifact-id"
+
+      # Tells the platform that artifact is deployed to target_environment (no real deploy happens)
+      - name: Register deployed artifact
+        kind: deploy
+        uses: cloudbees-io/register-deployed-artifact@v2
+        with:
+          artifact-id: ${{ steps.pick.outputs.artifact-id }}
+          target-environment: ${{ inputs.target_environment }}
